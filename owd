@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# owd — OpenWrt 日常开发助手（运行在 WSL2 openwrt 发行版内）
+# 由 WorkBuddy skill `openwrt-dev` 提供。安装位置：~/openwrt/owd
+set -uo pipefail
+
+ROOT="${OWD_ROOT:-$HOME/openwrt}"
+ROUTER="${OWD_ROUTER:-root@ciallo.lan}"
+SECRETS="$HOME/.config/owd/secrets.env"
+# shellcheck disable=SC1090
+[ -f "$SECRETS" ] && . "$SECRETS"
+
+C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_C=$'\e[36m'; C_0=$'\e[0m'
+die()  { echo "${C_R}✗ $*${C_0}" >&2; exit 1; }
+say()  { echo "${C_C}▸ $*${C_0}"; }
+ok()   { echo "${C_G}✓ $*${C_0}"; }
+warn() { echo "${C_Y}! $*${C_0}"; }
+
+cur_target() { sed -n 's/^CONFIG_TARGET=//p' "$ROOT/.config" 2>/dev/null | head -1; }
+src_dir() {
+  local t; t="$(cur_target)"
+  [ -n "$t" ] || die ".config 里没有 CONFIG_TARGET，先执行：owd owbm select"
+  [ -d "$ROOT/srcs/$t" ] || die "源码目录不存在：$ROOT/srcs/$t（先执行 owd owbm target init）"
+  printf '%s\n' "$ROOT/srcs/$t"
+}
+
+# ---------- 路由器连接（优先免密 key，回退 sshpass + ROUTER_PASS） ----------
+# 注意：ssh 必须加 -n，否则会继承调用方 stdin，把 heredoc 里后续脚本内容吃掉
+router_ready() { ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$ROUTER" true >/dev/null 2>&1; }
+
+router_ssh() {
+  if router_ready; then
+    ssh -n -o StrictHostKeyChecking=accept-new "$ROUTER" "$@"
+  elif [ -n "${ROUTER_PASS:-}" ] && command -v sshpass >/dev/null 2>&1; then
+    sshpass -p "$ROUTER_PASS" ssh -n -o StrictHostKeyChecking=accept-new \
+      -o PreferredAuthentications=password -o PubkeyAuthentication=no "$ROUTER" "$@"
+  else
+    die "路由器未认证。配置免密：owd key install；或把密码写进 $SECRETS 的 ROUTER_PASS="
+  fi
+}
+
+router_scp() { # <本地文件> <远端路径>
+  if router_ready; then
+    scp -q -o StrictHostKeyChecking=accept-new "$1" "$ROUTER:$2"
+  elif [ -n "${ROUTER_PASS:-}" ] && command -v sshpass >/dev/null 2>&1; then
+    sshpass -p "$ROUTER_PASS" scp -q -o StrictHostKeyChecking=accept-new \
+      -o PreferredAuthentications=password -o PubkeyAuthentication=no "$1" "$ROUTER:$2"
+  else
+    die "路由器未认证。配置免密：owd key install"
+  fi
+}
+
+# ---------- 子命令 ----------
+cmd_status() {
+  echo "根目录  : $ROOT"
+  echo "当前目标: $(cur_target || true)"
+  local sd; sd="$(src_dir 2>/dev/null || true)"
+  if [ -n "$sd" ]; then
+    echo "源码    : ${sd#$ROOT/}  $(git -C "$sd" rev-parse --abbrev-ref HEAD 2>/dev/null)@$(git -C "$sd" rev-parse --short HEAD 2>/dev/null)"
+    local fw; fw=$(find "$sd/bin/targets" -name '*-sysupgrade.bin' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+    [ -n "$fw" ] && echo "最近固件: ${fw#$ROOT/}  ($(date -r "$fw" '+%m-%d %H:%M'))"
+    local ipk; ipk=$(find "$sd/bin" -name '*.ipk' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+    [ -n "$ipk" ] && echo "最近 ipk: ${ipk#$ROOT/}"
+  fi
+  df -h "$ROOT" | tail -1 | awk '{print "磁盘剩余: "$4" / "$2}'
+  if router_ready; then
+    echo -n "路由器  : "
+    router_ssh '. /etc/openwrt_release; printf "%s / %s / up %s min\n" "$DISTRIB_DESCRIPTION" "$(uname -r)" "$(( $(cut -d. -f1 /proc/uptime) / 60 ))"' 2>/dev/null || echo "已连通但命令失败"
+  else
+    echo "路由器  : 未认证或不可达"
+  fi
+}
+
+cmd_owbm() { cd "$ROOT" || die "进不去 $ROOT"; ./owbm "$@"; }
+
+cmd_build() {
+  local sd; sd="$(src_dir)"
+  say "构建 $(cur_target)  $( [ $# -gt 0 ] && echo "参数: $*" )"
+  make -C "$sd" -j"$(nproc)" "$@"
+}
+
+cmd_pkg() {
+  [ $# -ge 1 ] || die "用法：owd pkg <包名> [make 参数]"
+  local name="$1"; shift
+  local sd; sd="$(src_dir)"
+  local rel
+  rel=$(cd "$sd" && find package feeds -maxdepth 6 -type d -name "$name" -print -quit 2>/dev/null)
+  [ -n "$rel" ] || die "package/ 与 feeds/ 下找不到包目录 '$name'"
+  # feeds/xxx 的 make 目标必须是 package/feeds/xxx
+  case "$rel" in feeds/*) rel="package/$rel" ;; esac
+  say "编译 $rel"
+  make -C "$sd" "$rel/compile" V=s "$@"
+}
+
+cmd_syncpkg() {
+  [ $# -ge 1 ] || die "用法：owd syncpkg <包名> [源子目录]"
+  local name="$1" sub="${2:-}"
+  local sd; sd="$(src_dir)"
+  local src="$ROOT/packages/$name"
+  [ -d "$src" ] || die "源包不存在：$src"
+  [ -n "$sub" ] && src="$src/$sub"
+  local leaf; leaf=$(basename "${sub:-$name}")
+  local dest="$sd/package/custom/$leaf"
+  if [ ! -d "$dest" ]; then
+    local found; found=$(cd "$sd" && find package/custom -maxdepth 6 -type d -name "$leaf" -print -quit 2>/dev/null)
+    [ -n "$found" ] && dest="$sd/$found"
+  fi
+  [ -d "$dest" ] || die "找不到编译目标目录（先执行 owd owbm package install）"
+  command -v rsync >/dev/null || die "缺少 rsync"
+  say "同步 ${src#$ROOT/} → ${dest#$sd/}"
+  rsync -a --delete --exclude '.git' --exclude 'bin' --exclude 'target' "$src/" "$dest/"
+  ok "已同步，接着：owd pkg $name"
+}
+
+cmd_ipk() {
+  local sd pat="${1:-}"; sd="$(src_dir)"
+  find "$sd/bin" -name '*.ipk' -printf '%T@ %s %p\n' 2>/dev/null \
+    | { [ -n "$pat" ] && grep -- "$pat" || cat; } \
+    | sort -rn | head -15 \
+    | while read -r t s p; do
+        printf '%s  %7s  %s\n' "$(date -d "@${t%.*}" '+%m-%d %H:%M')" "$(numfmt --to=iec "$s" 2>/dev/null || echo "$s")" "${p#$sd/}"
+      done
+}
+
+cmd_deploy() {
+  local sd; sd="$(src_dir)"; local arg="${1:-}" file=""
+  if [ -n "$arg" ] && [ -f "$arg" ]; then
+    file="$arg"
+  else
+    file=$(find "$sd/bin" -name '*.ipk' -printf '%T@ %p\n' 2>/dev/null \
+      | { [ -n "$arg" ] && grep -- "$arg" || cat; } \
+      | sort -rn | head -1 | cut -d' ' -f2-)
+  fi
+  [ -n "$file" ] && [ -f "$file" ] || die "没找到 ipk${arg:+（关键字：$arg）}"
+  local base; base=$(basename "$file")
+  say "上传 ${file#$sd/} → $ROUTER:/tmp/$base"
+  router_scp "$file" "/tmp/$base" || die "上传失败"
+  say "安装中"
+  router_ssh "opkg install --force-reinstall /tmp/$base 2>&1 | tail -15; rm -f /tmp/$base"
+  ok "已部署 $base"
+  warn "LuCI 界面若未刷新：owd router '/etc/init.d/uhttpd restart'"
+}
+
+cmd_router() {
+  [ $# -gt 0 ] || die "用法：owd router <shell 命令>"
+  router_ssh "$*"
+}
+
+cmd_key() {
+  local act="${1:-status}"
+  case "$act" in
+    install)
+      [ -f "$HOME/.ssh/id_ed25519.pub" ] || { mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && ssh-keygen -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519" -q; }
+      say "把公钥写入路由器 /etc/dropbear/authorized_keys（需要一次 root 密码）"
+      [ -n "${ROUTER_PASS:-}" ] || die "先在 $SECRETS 里写 ROUTER_PASS=你的路由器密码"
+      sshpass -p "$ROUTER_PASS" ssh-copy-id -o StrictHostKeyChecking=accept-new \
+        -o PreferredAuthentications=password -o PubkeyAuthentication=no "$ROUTER" 2>&1 | tail -3
+      router_ready && ok "免密登录已生效" || die "免密未生效，检查 dropbear 配置"
+      ;;
+    show) cat "$HOME/.ssh/id_ed25519.pub" 2>/dev/null || die "还没有生成密钥，先执行 owd key install" ;;
+    *)    router_ready && ok "路由器免密可用" || warn "路由器免密不可用（会回退到 ROUTER_PASS）" ;;
+  esac
+}
+
+cmd_log() {
+  local sd n="${1:-40}"; sd="$(src_dir)"
+  local f; f=$(find "$sd/logs" "$sd/tmp" -name '*.txt' -newermt '-3 days' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+  [ -n "$f" ] || die "近三天没有构建日志"
+  say "${f#$sd/} 末 $n 行"
+  tail -n "$n" "$f"
+}
+
+cmd_git() {
+  [ $# -ge 1 ] || die "用法：owd git <包名> <git 参数...>"
+  local p="$1"; shift
+  local d="$ROOT/packages/$p"
+  [ -d "$d" ] || die "包目录不存在：$d"
+  git -C "$d" "$@"
+}
+
+cmd_help() {
+  cat <<'HELP'
+owd — OpenWrt 日常开发助手
+
+  status                环境总览（目标/源码/产物/磁盘/路由器）
+  owbm <args...>        透传 owbm（list/select/build/target/package/sync/custom/run）
+  build [make 参数]     全量构建当前目标（-j$(nproc)）
+  pkg <包名> [参数]     单包编译，自动定位 package/ 或 feeds/ 下的路径
+  syncpkg <包名> [子目录]  把 packages/<包名> 覆盖同步进源码树的 package/custom
+  ipk [关键字]          列出最近的 ipk 产物
+  deploy [ipk|关键字]   上传并 opkg 安装到路由器（缺省=最新 ipk）
+  router <命令>         在路由器上执行命令
+  log [行数]            看最近一次构建日志
+  git <包名> <参数...>  对 packages/<包名> 执行 git
+  key [install|show]    路由器免密登录配置/查看
+HELP
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    status) cmd_status "$@" ;;
+    owbm)   cmd_owbm "$@" ;;
+    build)  cmd_build "$@" ;;
+    pkg)    cmd_pkg "$@" ;;
+    syncpkg) cmd_syncpkg "$@" ;;
+    ipk)    cmd_ipk "$@" ;;
+    deploy) cmd_deploy "$@" ;;
+    router) cmd_router "$@" ;;
+    log)    cmd_log "$@" ;;
+    git)    cmd_git "$@" ;;
+    key)    cmd_key "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "未知命令 '$cmd'，执行 owd help 查看用法" ;;
+  esac
+}
+
+main "$@"
