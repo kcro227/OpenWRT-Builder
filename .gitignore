@@ -19,3 +19,6 @@ target/
 !/targets/default/**
 
 backup/
+# build logs and scratch dirs
+/logs/
+/tmp/
