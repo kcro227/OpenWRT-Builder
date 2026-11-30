@@ -10,7 +10,7 @@ use std::process;
 
 use crate::app::{CONFIG_FILE, CONFIG_SRC_KEY, CONFIG_TARGET_KEY, SourceConfig, SRCS_DIR, TARGETS_DIR};
 use crate::build::run_make;
-use crate::config::{ensure_dir_exists, get_current_target, read_targets, sync_package_config, update_config};
+use crate::config::{ensure_dir_exists, get_current_target, read_targets, update_config};
 use crate::packages::ensure_feed_config_file;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -284,7 +284,6 @@ pub fn target_init() -> Result<()> {
     println!("{}", format!("已更新 .config 中的 {}={}", CONFIG_SRC_KEY, src_value).green());
 
     download_source(&target, &source_config)?;
-    sync_package_config(&target)?;
     Ok(())
 }
 
@@ -506,6 +505,6 @@ pub fn download_source(target: &str, config: &SourceConfig) -> Result<()> {
 pub fn config_sync() -> Result<()> {
     let target = get_current_target()?;
     println!("{}", format!("同步目标 {} 的配置...", target).cyan());
-    sync_package_config(&target)?;
+    println!("{}", "sync 校验将在后续接入。".yellow());
     Ok(())
 }

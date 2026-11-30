@@ -9,6 +9,7 @@ pub const SRCS_DIR: &str = "srcs";
 pub const PACKAGES_DIR: &str = "packages";
 pub const CONFIG_FILE: &str = ".config";
 pub const CONFIG_TARGET_KEY: &str = "CONFIG_TARGET";
+pub const CONFIG_OWRT_TARGET_KEY: &str = "CONFIG_OWRT_TARGET";
 pub const CONFIG_SRC_KEY: &str = "CONFIG_SRC";
 pub const FEED_CONFIG_FILE: &str = "feed.config";
 

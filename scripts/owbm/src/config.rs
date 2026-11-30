@@ -1,102 +1,150 @@
 use anyhow::{Result, Context};
 use colored::*;
 use dialoguer::{Select, theme::ColorfulTheme};
-use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::app::{CONFIG_FILE, CONFIG_TARGET_KEY, TARGETS_DIR};
+use crate::app::{CONFIG_FILE, CONFIG_OWRT_TARGET_KEY, CONFIG_TARGET_KEY, SRCS_DIR, TARGETS_DIR};
+use crate::owrt::{archive_packagelist, detect_from_config, OwrtTarget};
 
-pub fn sync_package_config(target: &str) -> Result<usize> {
-    let packagelist_path = Path::new(TARGETS_DIR).join(target).join("packagelist.txt");
-    if !packagelist_path.exists() {
-        println!("{}", format!("目标 '{}' 没有 packagelist.txt，跳过软件包同步。", target).yellow());
-        return Ok(0);
-    }
-
-    let file = File::open(&packagelist_path).context("打开 packagelist.txt 失败")?;
-    let reader = BufReader::new(file);
-    let mut expected = HashSet::new();
-    for line in reader.lines() {
-        let line = line.context("读取 packagelist.txt 时发生 I/O 错误")?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        expected.insert(line.to_string());
-    }
-
-    let config_path = env::current_dir().context("无法获取当前工作目录")?.join(CONFIG_FILE);
-    let mut lines = Vec::new();
-    let mut current = HashSet::new();
-    if config_path.exists() {
-        let content = fs::read_to_string(&config_path).context("读取 .config 失败")?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("CONFIG_PACKAGE_") && trimmed.ends_with("=y") {
-                if let Some(pkg) = trimmed
-                    .strip_prefix("CONFIG_PACKAGE_")
-                    .and_then(|s| s.strip_suffix("=y"))
-                {
-                    current.insert(pkg.to_string());
-                }
-            }
-            lines.push(line.to_string());
-        }
-    }
-
-    let to_add: Vec<&String> = expected.difference(&current).collect();
-    let to_remove: Vec<&String> = current.difference(&expected).collect();
-
-    if !to_add.is_empty() {
-        println!("{}", format!("添加软件包配置 ({}个):", to_add.len()).green());
-        for pkg in &to_add {
-            println!("  + {}", pkg);
-        }
-    }
-    if !to_remove.is_empty() {
-        println!("{}", format!("移除软件包配置 ({}个):", to_remove.len()).yellow());
-        for pkg in &to_remove {
-            println!("  - {}", pkg);
-        }
-    }
-    if to_add.is_empty() && to_remove.is_empty() {
-        println!("{}", "软件包配置无变化。".yellow());
-        return Ok(0);
-    }
-
-    let mut new_lines = Vec::new();
-    for line in lines {
-        if line.starts_with("CONFIG_PACKAGE_") && line.ends_with("=y") {
-            if let Some(pkg) = line
-                .strip_prefix("CONFIG_PACKAGE_")
-                .and_then(|s| s.strip_suffix("=y"))
-            {
-                if expected.contains(pkg) {
-                    new_lines.push(line);
-                }
-            } else {
-                new_lines.push(line);
-            }
-        } else {
-            new_lines.push(line);
-        }
-    }
-
-    for pkg in &to_add {
-        new_lines.push(format!("CONFIG_PACKAGE_{}=y", pkg));
-    }
-
-    let mut file = File::create(config_path).context("写入 .config 失败")?;
-    for line in new_lines {
-        writeln!(file, "{}", line).context("写入 .config 失败")?;
-    }
-
-    Ok(to_add.len())
+#[derive(Debug)]
+pub struct MigrationReport {
+    pub detected: Option<OwrtTarget>,
+    pub seeded_packagelist: bool,
+    pub stripped: usize,
+    pub legacy_config: Option<PathBuf>,
 }
 
+pub(crate) fn read_owrt_target_from(config_path: &Path) -> Result<Option<OwrtTarget>> {
+    if !config_path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+    let prefix = format!("{}=", CONFIG_OWRT_TARGET_KEY);
+    for line in content.lines() {
+        if let Some(v) = line.trim().strip_prefix(&prefix) {
+            let v = v.trim();
+            if v.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(OwrtTarget::parse(v)?));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn set_owrt_target_in(config_path: &Path, t: &OwrtTarget) -> Result<()> {
+    let new_line = format!("{}={}", CONFIG_OWRT_TARGET_KEY, t.id());
+    let content = if config_path.is_file() {
+        fs::read_to_string(config_path).with_context(|| format!("读取 {} 失败", config_path.display()))?
+    } else {
+        String::new()
+    };
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    let mut found = false;
+    for line in &mut lines {
+        if line.starts_with(CONFIG_OWRT_TARGET_KEY) && line.contains('=') {
+            *line = new_line.clone();
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        lines.push(new_line);
+    }
+    write_lines(config_path, &lines)
+}
+
+fn write_lines(config_path: &Path, lines: &[String]) -> Result<()> {
+    let mut file = File::create(config_path)
+        .with_context(|| format!("写入 {} 失败", config_path.display()))?;
+    for line in lines {
+        writeln!(file, "{}", line).with_context(|| format!("写入 {} 失败", config_path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn get_current_owrt_target() -> Result<Option<OwrtTarget>> {
+    let cfg = env::current_dir().context("无法获取当前工作目录")?.join(CONFIG_FILE);
+    read_owrt_target_from(&cfg)
+}
+
+pub fn set_current_owrt_target(t: &OwrtTarget) -> Result<()> {
+    let cfg = env::current_dir().context("无法获取当前工作目录")?.join(CONFIG_FILE);
+    set_owrt_target_in(&cfg, t)
+}
+
+pub fn strip_package_entries(config_path: &Path) -> Result<usize> {
+    if !config_path.is_file() {
+        return Ok(0);
+    }
+    let content = fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = 0usize;
+    for line in content.lines() {
+        if line.starts_with("CONFIG_PACKAGE_") {
+            removed += 1;
+        } else {
+            kept.push(line.to_string());
+        }
+    }
+    if removed > 0 {
+        write_lines(config_path, &kept)?;
+    }
+    Ok(removed)
+}
+
+pub fn migrate_owrt_state(
+    project_root: &Path,
+    owbm: &str,
+    known: &[OwrtTarget],
+) -> Result<MigrationReport> {
+    let root_cfg = project_root.join(CONFIG_FILE);
+    let mut report = MigrationReport {
+        detected: None,
+        seeded_packagelist: false,
+        stripped: 0,
+        legacy_config: None,
+    };
+
+    let legacy = project_root.join(TARGETS_DIR).join(owbm).join(".config");
+    if legacy.is_file() {
+        println!(
+            "{}",
+            format!(
+                "{}/.config 在旧位置未收编，如需使用请手工 cp 到 {}/<board>_<subtarget>/.config",
+                legacy.display(),
+                project_root.join(TARGETS_DIR).join(owbm).display()
+            )
+            .yellow()
+        );
+        report.legacy_config = Some(legacy);
+    }
+
+    if read_owrt_target_from(&root_cfg)?.is_none() {
+        let src_cfg = project_root.join(SRCS_DIR).join(owbm).join(CONFIG_FILE);
+        if let Some(t) = detect_from_config(&src_cfg, known)? {
+            set_owrt_target_in(&root_cfg, &t)?;
+            let seed = project_root.join(TARGETS_DIR).join(owbm).join("packagelist.txt");
+            let dst = archive_packagelist(&project_root.join(TARGETS_DIR), owbm, &t);
+            if seed.is_file() && !dst.exists() {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&seed, &dst)?;
+                report.seeded_packagelist = true;
+            }
+            report.detected = Some(t);
+        }
+    }
+
+    report.stripped = strip_package_entries(&root_cfg)?;
+    Ok(report)
+}
 pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     ensure_dir_exists(path)?;
@@ -129,7 +177,6 @@ pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
     update_config(CONFIG_TARGET_KEY, selected)?;
     println!("{}", format!("已选择目标: {}，并保存到 .config", selected).green());
 
-    sync_package_config(selected)?;
     Ok(())
 }
 
@@ -223,3 +270,52 @@ pub fn read_targets(path: &Path) -> Result<Vec<String>> {
     targets.sort();
     Ok(targets)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owrt::{temp_dir_for_test, OwrtTarget};
+
+    #[test]
+    fn test_set_and_get_owrt_target() {
+        let dir = temp_dir_for_test("state-rw");
+        let cfg = dir.join(".config");
+        std::fs::write(&cfg, "CONFIG_TARGET=immortal\nCONFIG_SRC=u;r\n").unwrap();
+        set_owrt_target_in(&cfg, &OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) }).unwrap();
+        let got = read_owrt_target_from(&cfg).unwrap().unwrap();
+        assert_eq!(got.id(), "mediatek/filogic");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("CONFIG_OWRT_TARGET=mediatek/filogic"));
+        assert!(text.contains("CONFIG_TARGET=immortal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    
+    #[test]
+    fn test_strip_package_entries() {
+        let dir = temp_dir_for_test("strip-pkg");
+        let cfg = dir.join(".config");
+        std::fs::write(&cfg, "CONFIG_TARGET=immortal\nCONFIG_PACKAGE_mwan3=y\nCONFIG_OWRT_TARGET=armsr\n").unwrap();
+        let removed = strip_package_entries(&cfg).unwrap();
+        assert_eq!(removed, 1);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("CONFIG_PACKAGE_"));
+        assert!(text.contains("CONFIG_OWRT_TARGET=armsr"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+#[test]
+    fn test_migrate_reports_legacy_config_without_moving_it() {
+        let dir = temp_dir_for_test("migrate-legacy");
+        std::fs::create_dir_all(dir.join("targets/immortal")).unwrap();
+        let legacy = dir.join("targets/immortal/.config");
+        std::fs::write(&legacy, "CONFIG_TARGET_mediatek=y\n").unwrap();
+        std::fs::write(dir.join(".config"), "CONFIG_TARGET=immortal\n").unwrap();
+        let known = vec![OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) }];
+        let report = migrate_owrt_state(&dir, "immortal", &known).unwrap();
+        assert_eq!(report.legacy_config.as_deref(), Some(legacy.as_path()));
+        assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // OWBM_TEST_APPEND_POINT
+}
+
