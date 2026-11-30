@@ -79,7 +79,7 @@ CONFIG_OWRT_TARGET 缺失 = 还没有选过 OpenWrt target。
       source.json
       custom/                     # 不变，属于 owbm 目标
       resource/                   # 不变，属于 owbm 目标
-      packagelist.txt             # 旧文件，保留但不再读取，提示可删
+      packagelist.txt             # 种子模板：新 OpenWrt target 目录从这里复制 packagelist
       mediatek_filogic/
         .config
         packagelist.txt
@@ -152,3 +152,23 @@ CONFIG_OWRT_TARGET 缺失 = 还没有选过 OpenWrt target。
 - 交互文案与颜色。
 - 备份文件名的具体格式。
 
+## 评审后的补充决议（2026-11-30）
+
+评审提出 7 点，2 点由用户决定，5 点由实现方拍板。以下决议优先于上文冲突处。
+
+### 用户决定
+
+1. **packagelist 的语义 = 只表示「要 vendor 进源码树」**。它决定把 packages/ 里哪些包目录复制进 srcs/<owbm>/package/custom，不决定 OpenWrt 构建里是否启用（那由该 target 的 .config 决定）。
+   - 切换 target 不清理上一个 target 装进 package/custom 的残留；没启用的包不影响构建。
+   - owbm sync 只校验 packagelist 每个条目能否在 packages/ 或源码树里找到，缺失则打印清单并以退出码 1 结束；不写任何文件，也不比对存档 .config 里的 CONFIG_PACKAGE_*。
+   - 因此「存档 .config 原样拷进拷出」的约束不受影响。
+2. **旧位置的手工存档（如 targets/n60pro-237/.config）只提示，不提供收编命令**。迁移时打印一行提示，用户自行 cp 到 targets/<owbm>/<board>_<subtarget>/.config。
+
+### 实现方拍板
+
+3. **targets/<owbm>/packagelist.txt 保留为「种子模板」**：target add 仍写这里；某个 OpenWrt target 目录没有 packagelist.txt 时从种子复制过去（首次识别、target add 后选第一个 target 时都会发生）。上文「提示可删」的说法作废。
+4. **target init 的新行为**：克隆完成后，若 CONFIG_OWRT_TARGET 已选且该 target 有存档，自动把存档 load 进新树并打印；否则提示「源码已就绪，请 owbm target config 配置后 owbm target save」。删除原 sync_package_config 调用，改为第 3 条的种子复制。
+5. **新克隆树里没有 .config 的分支**：切到无存档 target 时，若 srcs/<owbm>/.config 存在则改名成 .config.bak-<旧target>-<时间>，不存在则跳过备份、只打印提示。
+6. **bin/targets/*/config.buildinfo 不参与迁移**：它不是完整 .config（几 KB），与约束冲突，列为非目标。已构建过的 target 在存档建好之前显示 [无存档]，需要重新 menuconfig。
+7. **固件判定口径**：只查当前 owbm + OpenWrt target 对应的 bin/targets/<board>/<subtarget 或 board>/（无 subtarget 时少一层），候选后缀以 targets/immortal/custom/bash_cp.sh 为准：*-sysupgrade.bin、*-sysupgrade.itb、*-sysupgrade.img.gz、*-efi.img.gz，按 mtime 取最新；找不到则 FIRMWARE 为空并提示。绝不跨 target 查找。
+8. **冒烟验证不得损坏正在用的配置**：测试前把 srcs/immortal/.config 复制到 /tmp/owbm-smoke-<时间>.config，测试后还原并比对 sha256，结束状态必须与测试前一致。
