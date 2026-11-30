@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::app::{CONFIG_FILE, CONFIG_SRC_KEY, CONFIG_TARGET_KEY, SourceConfig, SRCS_DIR, TARGETS_DIR};
 use crate::build::run_make;
-use crate::config::{ensure_dir_exists, get_current_target, read_targets, update_config};
+use crate::config::{ensure_dir_exists, get_current_target, read_owrt_target_from, read_targets, set_owrt_target_in, update_config};
+use crate::owrt::{archive_config, is_dirty, OwrtTarget};
 use crate::packages::ensure_feed_config_file;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -508,3 +509,180 @@ pub fn config_sync() -> Result<()> {
     println!("{}", "sync 校验将在后续接入。".yellow());
     Ok(())
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwitchOutcome {
+    Switched,
+    BackedUp(PathBuf),
+    Cancelled,
+}
+
+fn backup_stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn switch_to_at(
+    project_root: &Path,
+    owbm: &str,
+    target: &OwrtTarget,
+    decision: Option<SwitchDecision>,
+) -> Result<SwitchOutcome> {
+    let targets_dir = project_root.join(TARGETS_DIR);
+    let src_dir = project_root.join(SRCS_DIR).join(owbm);
+    let src_cfg = src_dir.join(CONFIG_FILE);
+    let root_cfg = project_root.join(CONFIG_FILE);
+
+    let current = read_owrt_target_from(&root_cfg)?;
+
+    let dirty = if src_cfg.is_file() {
+        let reference = current.clone().unwrap_or_else(|| target.clone());
+        let arc = archive_config(&targets_dir, owbm, &reference);
+        if current.is_some() || arc.is_file() {
+            is_dirty(&src_cfg, &arc)?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if dirty {
+        let label = current
+            .as_ref()
+            .map(|t| t.id())
+            .unwrap_or_else(|| target.id());
+        match decision {
+            None => anyhow::bail!(
+                "当前 .config 未保存（与 {} 的存档不一致），请用 --save 保存或 --force 放弃",
+                label
+            ),
+            Some(SwitchDecision::Cancel) => return Ok(SwitchOutcome::Cancelled),
+            Some(SwitchDecision::Save) => {
+                let arc = archive_config(&targets_dir, owbm, &current.clone().unwrap_or_else(|| target.clone()));
+                if let Some(parent) = arc.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_cfg, &arc)?;
+                println!("{}", format!("已保存当前 .config 到 {}", arc.display()).green());
+            }
+            Some(SwitchDecision::Discard) => {}
+        }
+    }
+
+    let new_arc = archive_config(&targets_dir, owbm, target);
+    let outcome = if new_arc.is_file() {
+        if let Some(parent) = src_cfg.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&new_arc, &src_cfg)?;
+        SwitchOutcome::Switched
+    } else {
+        let mut backed = None;
+        if src_cfg.is_file() {
+            let old_name = current
+                .as_ref()
+                .map(|t| t.dir_name())
+                .unwrap_or_else(|| "unknown".to_string());
+            let bak = src_dir.join(format!(".config.bak-{}-{}", old_name, backup_stamp()));
+            fs::rename(&src_cfg, &bak)?;
+            backed = Some(bak);
+        }
+        match backed {
+            Some(p) => SwitchOutcome::BackedUp(p),
+            None => SwitchOutcome::Switched,
+        }
+    };
+
+    set_owrt_target_in(&root_cfg, target)?;
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owrt::{archive_config, temp_dir_for_test, OwrtTarget};
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_switch_to_missing_archive_backs_up_config() {
+        let dir = temp_dir_for_test("switch-backup");
+        let src_cfg = dir.join("srcs/immortal/.config");
+        std::fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&src_cfg, "CONFIG_TARGET_mediatek_filogic=y\n").unwrap();
+        let t = OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) };
+        let out = switch_to_at(&dir, "immortal", &t, None).unwrap();
+        assert!(matches!(out, SwitchOutcome::BackedUp(_)));
+        assert!(!src_cfg.exists());
+        let baks: Vec<_> = std::fs::read_dir(dir.join("srcs/immortal")).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".config.bak-"))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    
+    #[test]
+    fn test_switch_dirty_without_decision_errors() {
+        let dir = temp_dir_for_test("switch-dirty");
+        let src_cfg = dir.join("srcs/immortal/.config");
+        std::fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&src_cfg, "edited=y\n").unwrap();
+        let t = OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) };
+        let arc = archive_config(&dir.join("targets"), "immortal", &t);
+        std::fs::create_dir_all(arc.parent().unwrap()).unwrap();
+        std::fs::write(&arc, "archived=y\n").unwrap();
+        let err = switch_to_at(&dir, "immortal", &t, None).unwrap_err();
+        assert!(err.to_string().contains("未保存"));
+        assert_eq!(std::fs::read_to_string(&src_cfg).unwrap(), "edited=y\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    
+    #[test]
+    fn test_switch_discard_replaces_config() {
+        let dir = temp_dir_for_test("switch-discard");
+        let src_cfg = dir.join("srcs/immortal/.config");
+        std::fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&src_cfg, "edited=y\n").unwrap();
+        let t = OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) };
+        let arc = archive_config(&dir.join("targets"), "immortal", &t);
+        std::fs::create_dir_all(arc.parent().unwrap()).unwrap();
+        std::fs::write(&arc, "archived=y\n").unwrap();
+        switch_to_at(&dir, "immortal", &t, Some(SwitchDecision::Discard)).unwrap();
+        assert_eq!(std::fs::read_to_string(&src_cfg).unwrap(), "archived=y\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    
+    #[test]
+    fn test_switch_save_writes_archive_first() {
+        let dir = temp_dir_for_test("switch-save");
+        let src_cfg = dir.join("srcs/immortal/.config");
+        std::fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&src_cfg, "edited=y\n").unwrap();
+        let old = OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) };
+        let new = OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) };
+        let old_arc = archive_config(&dir.join("targets"), "immortal", &old);
+        std::fs::create_dir_all(old_arc.parent().unwrap()).unwrap();
+        std::fs::write(&old_arc, "archived-old=y\n").unwrap();
+        let new_arc = archive_config(&dir.join("targets"), "immortal", &new);
+        std::fs::create_dir_all(new_arc.parent().unwrap()).unwrap();
+        std::fs::write(&new_arc, "archived-new=y\n").unwrap();
+        switch_to_at(&dir, "immortal", &old, Some(SwitchDecision::Discard)).unwrap();
+        std::fs::write(&src_cfg, "edited=y\n").unwrap();
+        switch_to_at(&dir, "immortal", &new, Some(SwitchDecision::Save)).unwrap();
+        assert_eq!(std::fs::read_to_string(&old_arc).unwrap(), "edited=y\n");
+        assert_eq!(std::fs::read_to_string(&src_cfg).unwrap(), "archived-new=y\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // OWBM_TEST_APPEND_POINT
+}
+
