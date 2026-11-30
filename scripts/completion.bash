@@ -15,6 +15,11 @@ _owbm_completions() {
                 COMPREPLY=($(compgen -W "$(./owbm target list --plain 2>/dev/null)" -- "$cur"))
             fi
             ;;
+        load)
+            if [[ -x ./owbm ]]; then
+                COMPREPLY=($(compgen -W "$(./owbm target list --plain 2>/dev/null)" -- "$cur"))
+            fi
+            ;;
         package)
             COMPREPLY=($(compgen -W "feed install update" -- "$cur"))
             ;;
