@@ -203,7 +203,7 @@ pub fn run() {
             PackageAction::Update { .. } => exit_on_error(crate::packages::package_update()),
             PackageAction::Install { .. } => exit_on_error(crate::packages::package_install()),
         },
-        Command::Sync => exit_on_error(crate::targets::config_sync()),
+        Command::Sync => exit_on_error(crate::packages::sync()),
         Command::Build(_) => exit_on_error(crate::build::build()),
         Command::Custom(args) => exit_on_error(crate::build::run_custom_script(&args.name, &args.extra_args)),
         Command::Run(args) => exit_on_error(crate::build::run_command(&args.cmd)),

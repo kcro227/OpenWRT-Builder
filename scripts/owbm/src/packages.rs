@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use walkdir::WalkDir;
 
-use crate::app::{CONFIG_FILE, FEED_CONFIG_FILE, PACKAGES_DIR};
+use crate::app::{FEED_CONFIG_FILE, PACKAGES_DIR};
 use crate::config::get_current_target;
 
 #[derive(Clone, Debug)]
@@ -667,6 +667,63 @@ pub fn current_packagelist_path() -> Result<PathBuf> {
         &t,
     ))
 }
+fn package_exists(project_root: &Path, name: &str) -> Result<bool> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let packages_dir = project_root.join(PACKAGES_DIR);
+    for cand in [packages_dir.join(name), packages_dir.join(base)] {
+        if cand.exists() {
+            return Ok(true);
+        }
+    }
+
+    let srcs = project_root.join(crate::app::SRCS_DIR);
+    if srcs.is_dir() {
+        for entry in std::fs::read_dir(&srcs).with_context(|| format!("读取 {} 失败", srcs.display()))? {
+            let entry = entry?;
+            let pkg_root = entry.path().join("package");
+            if !pkg_root.is_dir() {
+                continue;
+            }
+            for walk in WalkDir::new(&pkg_root).max_depth(4).into_iter().filter_map(|x| x.ok()) {
+                if walk.file_type().is_dir() && walk.file_name().to_string_lossy() == base {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn sync_check(project_root: &Path, packagelist: &Path) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for name in read_packagelist(packagelist)? {
+        if !package_exists(project_root, &name)? {
+            missing.push(name);
+        }
+    }
+    Ok(missing)
+}
+
+pub fn sync() -> Result<()> {
+    let root = std::env::current_dir().context("无法获取当前工作目录")?;
+    let packagelist = current_packagelist_path()?;
+    if !packagelist.is_file() {
+        anyhow::bail!(
+            "{} 不存在，请先 owbm target use 选择 OpenWrt target 并维护 packagelist.txt",
+            packagelist.display()
+        );
+    }
+    let missing = sync_check(&root, &packagelist)?;
+    if missing.is_empty() {
+        println!("{}", format!("{} 里的包都能在 packages/ 或源码树里找到。", packagelist.display()).green());
+        return Ok(());
+    }
+    println!("{}", format!("{} 个包找不到：", missing.len()).yellow());
+    for m in &missing {
+        println!("  - {}", m);
+    }
+    std::process::exit(1);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +748,16 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.matches("mwan3").count(), 1);
         assert!(text.contains("openclash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sync_check_reports_missing() {
+        let dir = temp_dir_for_test("sync-missing");
+        let pl = dir.join("packagelist.txt");
+        std::fs::write(&pl, "definitely-not-a-real-package-xyz\n").unwrap();
+        let missing = sync_check(&dir, &pl).unwrap();
+        assert_eq!(missing, vec!["definitely-not-a-real-package-xyz".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
