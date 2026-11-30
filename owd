@@ -15,12 +15,20 @@ say()  { echo "${C_C}▸ $*${C_0}"; }
 ok()   { echo "${C_G}✓ $*${C_0}"; }
 warn() { echo "${C_Y}! $*${C_0}"; }
 
-cur_target() { sed -n 's/^CONFIG_TARGET=//p' "$ROOT/.config" 2>/dev/null | head -1; }
+owbm_state() {
+  local bin="$ROOT/owbm"
+  [ -x "$bin" ] || die "未找到 $bin（先执行：bash scripts/build.sh release）"
+  local out
+  out="$("$bin" status --format=shell 2>/dev/null)" || die "owbm status 执行失败"
+  eval "$out"
+}
+
+cur_target() { owbm_state; printf '%s\n' "$OWBM_TARGET"; }
 src_dir() {
-  local t; t="$(cur_target)"
-  [ -n "$t" ] || die ".config 里没有 CONFIG_TARGET，先执行：owd owbm select"
-  [ -d "$ROOT/srcs/$t" ] || die "源码目录不存在：$ROOT/srcs/$t（先执行 owd owbm target init）"
-  printf '%s\n' "$ROOT/srcs/$t"
+  owbm_state
+  [ -n "${SRC_DIR:-}" ] || die "owbm status 没有返回源码路径，先执行：owd owbm select"
+  [ -d "$SRC_DIR" ] || die "源码目录不存在：$SRC_DIR（先执行：owd owbm target init）"
+  printf '%s\n' "$SRC_DIR"
 }
 
 # ---------- 路由器连接（优先免密 key，回退 sshpass + ROUTER_PASS） ----------
@@ -56,8 +64,13 @@ cmd_status() {
   local sd; sd="$(src_dir 2>/dev/null || true)"
   if [ -n "$sd" ]; then
     echo "源码    : ${sd#$ROOT/}  $(git -C "$sd" rev-parse --abbrev-ref HEAD 2>/dev/null)@$(git -C "$sd" rev-parse --short HEAD 2>/dev/null)"
-    local fw; fw=$(find "$sd/bin/targets" -name '*-sysupgrade.bin' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
-    [ -n "$fw" ] && echo "最近固件: ${fw#$ROOT/}  ($(date -r "$fw" '+%m-%d %H:%M'))"
+    owbm_state
+    echo "OpenWrt target: ${OWRT_TARGET:-未选择}  存档: $([ "${DIRTY:-true}" = "false" ] && echo 一致 || echo 未保存)"
+    if [ -n "${FIRMWARE:-}" ]; then
+      echo "最近固件: ${FIRMWARE#$ROOT/}  ($(date -r "$FIRMWARE" '+%m-%d %H:%M'))"
+    else
+      echo "最近固件: 无"
+    fi
     local ipk; ipk=$(find "$sd/bin" -name '*.ipk' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
     [ -n "$ipk" ] && echo "最近 ipk: ${ipk#$ROOT/}"
   fi
