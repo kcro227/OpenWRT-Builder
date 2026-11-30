@@ -470,29 +470,18 @@ pub fn package_install() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let requested = parse_requested_packages(&args[3..]);
 
-    let config_path = std::env::current_dir().context("无法获取当前工作目录")?.join(CONFIG_FILE);
-    if !config_path.exists() {
-        anyhow::bail!(".config 文件不存在，请先运行 owbm change 选择目标。");
+    let packagelist_path = current_packagelist_path()?;
+    if !packagelist_path.is_file() {
+        anyhow::bail!(
+            "{} 不存在，请先 owbm target use 选择 OpenWrt target 并维护 packagelist.txt",
+            packagelist_path.display()
+        );
     }
-
-    let file = File::open(config_path).context("打开 .config 失败")?;
-    let reader = BufReader::new(file);
-    let mut selected_packages = Vec::new();
-
-    for line in reader.lines() {
-        let line = line.context("读取 .config 时发生 I/O 错误")?;
-        let line = line.trim();
-        if line.starts_with("CONFIG_PACKAGE_") && line.ends_with("=y") {
-            if let Some(pkg_name) = line
-                .strip_prefix("CONFIG_PACKAGE_")
-                .and_then(|s| s.strip_suffix("=y"))
-            {
-                selected_packages.push(pkg_name.to_string());
-            }
-        }
-    }
+    let mut selected_packages = read_packagelist(&packagelist_path)?;
 
     if !requested.is_empty() {
+        append_packagelist(&packagelist_path, &requested)?;
+        selected_packages = read_packagelist(&packagelist_path)?;
         selected_packages.retain(|pkg| {
             requested.iter().any(|name| {                pkg == name
                     || pkg.ends_with(&format!("/{}", name))
@@ -622,3 +611,89 @@ pub fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub fn read_packagelist(path: &Path) -> Result<Vec<String>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("读取 {} 失败", path.display()))?;
+    Ok(content
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_string())
+        .collect())
+}
+
+pub fn append_packagelist(path: &Path, pkgs: &[String]) -> Result<usize> {
+    let existing = read_packagelist(path)?;
+    let mut to_add: Vec<String> = Vec::new();
+    for p in pkgs {
+        if !existing.iter().any(|e| e == p) && !to_add.iter().any(|e| e == p) {
+            to_add.push(p.clone());
+        }
+    }
+    if to_add.is_empty() {
+        return Ok(0);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = if path.is_file() {
+        std::fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?
+    } else {
+        String::new()
+    };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for p in &to_add {
+        out.push_str(p);
+        out.push('\n');
+    }
+    std::fs::write(path, out).with_context(|| format!("写入 {} 失败", path.display()))?;
+    Ok(to_add.len())
+}
+
+pub fn current_packagelist_path() -> Result<PathBuf> {
+    let root = std::env::current_dir().context("无法获取当前工作目录")?;
+    let owbm = get_current_target()?;
+    let t = crate::config::get_current_owrt_target()?.ok_or_else(|| {
+        anyhow::anyhow!("还没有选过 OpenWrt target，请先 owbm target use <target>")
+    })?;
+    Ok(crate::owrt::archive_packagelist(
+        &root.join(crate::app::TARGETS_DIR),
+        &owbm,
+        &t,
+    ))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owrt::temp_dir_for_test;
+
+    #[test]
+    fn test_read_packagelist_skips_comments_and_blanks() {
+        let dir = temp_dir_for_test("pl-read");
+        let p = dir.join("packagelist.txt");
+        std::fs::write(&p, "# note\nmwan3\n\nluci-app-mwan3\n").unwrap();
+        assert_eq!(read_packagelist(&p).unwrap(), vec!["mwan3".to_string(), "luci-app-mwan3".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    
+    #[test]
+    fn test_append_packagelist_dedupes() {
+        let dir = temp_dir_for_test("pl-append");
+        let p = dir.join("packagelist.txt");
+        std::fs::write(&p, "mwan3\n").unwrap();
+        let added = append_packagelist(&p, &["mwan3".to_string(), "openclash".to_string()]).unwrap();
+        assert_eq!(added, 1);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("mwan3").count(), 1);
+        assert!(text.contains("openclash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // OWBM_TEST_APPEND_POINT
+}
+
