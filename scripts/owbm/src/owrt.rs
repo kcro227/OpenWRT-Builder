@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,73 @@ impl OwrtTarget {
     }
 }
 
+pub fn parse_board_makefile(content: &str) -> (Option<String>, Vec<String>) {
+    let mut board = None;
+    let mut subs: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if board.is_none() {
+            for pfx in ["BOARD:=", "BOARD=", "BOARD ="] {
+                if let Some(v) = line.strip_prefix(pfx) {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        board = Some(v.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        for pfx in ["SUBTARGETS:=", "SUBTARGETS=", "SUBTARGETS ="] {
+            if let Some(v) = line.strip_prefix(pfx) {
+                subs = v.split_whitespace().map(|s| s.to_string()).collect();
+                break;
+            }
+        }
+    }
+    (board, subs)
+}
+
+pub fn scan_owrt_targets(src_dir: &Path) -> Result<Vec<OwrtTarget>> {
+    let linux_dir = src_dir.join("target").join("linux");
+    if !linux_dir.is_dir() {
+        bail!("{} 不是 OpenWrt 源码树（缺 target/linux）", src_dir.display());
+    }
+
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&linux_dir)
+        .with_context(|| format!("读取 {} 失败", linux_dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mk = dir.join("Makefile");
+        if !mk.is_file() {
+            eprintln!("警告: {} 没有 Makefile，跳过", dir.display());
+            continue;
+        }
+        let content = std::fs::read_to_string(&mk)
+            .with_context(|| format!("读取 {} 失败", mk.display()))?;
+        let (board, subs) = parse_board_makefile(&content);
+        let Some(board) = board else {
+            eprintln!("警告: {} 解析不出 BOARD，跳过", mk.display());
+            continue;
+        };
+        if subs.is_empty() {
+            out.push(OwrtTarget { board, subtarget: None });
+        } else {
+            for s in subs {
+                out.push(OwrtTarget { board: board.clone(), subtarget: Some(s) });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.id().cmp(&b.id()));
+    Ok(out)
+}
+
 #[cfg(test)]
 pub fn temp_dir_for_test(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("owbm-test-{}-{}", std::process::id(), tag));
@@ -98,4 +165,45 @@ mod tests {
         assert_eq!(OwrtTarget::resolve("mediatek/filogic", &known).unwrap().id(), "mediatek/filogic");
         assert!(OwrtTarget::resolve("rockchip/armv8", &known).is_err());
     }
+#[test]
+fn test_parse_board_makefile_with_subtargets() {
+    let content = "BOARD:=mediatek\nSUBTARGETS:=filogic mt7622\ninclude ../generic/target.mk\n";
+    let (board, subs) = parse_board_makefile(content);
+    assert_eq!(board.as_deref(), Some("mediatek"));
+    assert_eq!(subs, vec!["filogic".to_string(), "mt7622".to_string()]);
+}
+
+#[test]
+fn test_parse_board_makefile_without_subtargets() {
+    let content = "BOARD = armsr\n";
+    let (board, subs) = parse_board_makefile(content);
+    assert_eq!(board.as_deref(), Some("armsr"));
+    assert!(subs.is_empty());
+}
+
+#[test]
+fn test_scan_board_without_subtarget() {
+    let dir = temp_dir_for_test("scan-no-sub");
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("target/linux/armsr")).unwrap();
+    std::fs::write(src.join("target/linux/armsr/Makefile"), "BOARD:=armsr\n").unwrap();
+    let got = scan_owrt_targets(&src).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id(), "armsr");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_scan_skips_dir_without_makefile_and_sorts() {
+    let dir = temp_dir_for_test("scan-sort");
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("target/linux/mediatek")).unwrap();
+    std::fs::create_dir_all(src.join("target/linux/empty")).unwrap();
+    std::fs::write(src.join("target/linux/mediatek/Makefile"), "BOARD:=mediatek\nSUBTARGETS:=filogic\n").unwrap();
+    let got = scan_owrt_targets(&src).unwrap();
+    assert_eq!(got.iter().map(|t| t.id()).collect::<Vec<_>>(), vec!["mediatek/filogic"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+    // OWBM_TEST_APPEND_POINT
 }
