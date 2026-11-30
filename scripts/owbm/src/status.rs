@@ -22,7 +22,7 @@ pub fn find_firmware(src_dir: &Path, t: &OwrtTarget) -> Option<PathBuf> {
         return None;
     }
     let suffixes = firmware_suffixes();
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut best: Option<(std::time::SystemTime, String, PathBuf)> = None;
     for entry in std::fs::read_dir(&dir).ok()?.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -40,11 +40,15 @@ pub fn find_firmware(src_dir: &Path, t: &OwrtTarget) -> Option<PathBuf> {
             .ok()
             .and_then(|m| m.modified().ok())
             .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().map(|(b, _)| mtime > *b).unwrap_or(true) {
-            best = Some((mtime, path));
+        if best
+            .as_ref()
+            .map(|(b, n, _)| (mtime, name.as_str()) > (*b, n.as_str()))
+            .unwrap_or(true)
+        {
+            best = Some((mtime, name, path));
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, _, p)| p)
 }
 
 pub fn status_fields_at(project_root: &Path) -> Result<Vec<(String, String)>> {
@@ -108,7 +112,15 @@ pub fn status(fmt: StatusFormat) -> Result<()> {
         }
         StatusFormat::Human => {
             for (k, v) in &fields {
-                let value = if v.is_empty() { "-".to_string() } else { v.clone() };
+                let value = match (k.as_str(), v.is_empty()) {
+                    ("FIRMWARE", true) => "未找到（尚未编译？）".to_string(),
+                    ("FIRMWARE_TIME", false) => match v.parse::<u64>() {
+                        Ok(secs) => format!("{} UTC", crate::owrt::fmt_utc(secs)),
+                        Err(_) => v.clone(),
+                    },
+                    (_, true) => "-".to_string(),
+                    _ => v.clone(),
+                };
                 println!("{:14} {}", format!("{}:", k.to_lowercase()).cyan(), value);
             }
         }

@@ -498,7 +498,7 @@ pub fn package_install() -> Result<()> {
     if selected_packages.is_empty() {
         println!(
             "{}",
-            ".config 中没有 CONFIG_PACKAGE_xxx=y 条目，或指定的软件包未匹配到配置。".yellow()
+            "当前 target 的 packagelist.txt 里没有可安装的条目，或指定的软件包未匹配到配置。".yellow()
         );
         return Ok(());
     }

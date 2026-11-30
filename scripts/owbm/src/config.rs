@@ -15,6 +15,7 @@ pub struct MigrationReport {
     pub seeded_packagelist: bool,
     pub stripped: usize,
     pub legacy_config: Option<PathBuf>,
+    pub backup: Option<PathBuf>,
 }
 
 pub(crate) fn read_owrt_target_from(config_path: &Path) -> Result<Option<OwrtTarget>> {
@@ -72,9 +73,36 @@ pub fn get_current_owrt_target() -> Result<Option<OwrtTarget>> {
     read_owrt_target_from(&cfg)
 }
 
-pub fn set_current_owrt_target(t: &OwrtTarget) -> Result<()> {
-    let cfg = env::current_dir().context("无法获取当前工作目录")?.join(CONFIG_FILE);
-    set_owrt_target_in(&cfg, t)
+
+pub(crate) fn count_package_entries(config_path: &Path) -> Result<usize> {
+    if !config_path.is_file() {
+        return Ok(0);
+    }
+    let content = fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+    Ok(content
+        .lines()
+        .filter(|l| l.starts_with("CONFIG_PACKAGE_"))
+        .count())
+}
+
+pub(crate) fn clear_owrt_target_in(config_path: &Path) -> Result<bool> {
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+    let lines: Vec<String> = content.lines().map(String::from).collect();
+    let kept: Vec<String> = lines
+        .iter()
+        .filter(|l| !(l.starts_with(CONFIG_OWRT_TARGET_KEY) && l.contains('=')))
+        .cloned()
+        .collect();
+    if kept.len() == lines.len() {
+        return Ok(false);
+    }
+    write_lines(config_path, &kept)?;
+    Ok(true)
 }
 
 pub fn strip_package_entries(config_path: &Path) -> Result<usize> {
@@ -109,6 +137,7 @@ pub fn migrate_owrt_state(
         seeded_packagelist: false,
         stripped: 0,
         legacy_config: None,
+        backup: None,
     };
 
     let legacy = project_root.join(TARGETS_DIR).join(owbm).join(".config");
@@ -142,6 +171,21 @@ pub fn migrate_owrt_state(
         }
     }
 
+    if count_package_entries(&root_cfg)? > 0 {
+        let stamp = crate::owrt::fmt_utc(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        let backup = project_root.join(format!(".config.owbm-migrate-{}", stamp));
+        fs::copy(&root_cfg, &backup)?;
+        println!(
+            "{}",
+            format!("迁移前已备份根 .config 到 {}", backup.display()).green()
+        );
+        report.backup = Some(backup);
+    }
     report.stripped = strip_package_entries(&root_cfg)?;
     Ok(report)
 }
@@ -174,7 +218,14 @@ pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
         .context("交互式选择目标失败")?;
 
     let owbm = owbm_targets[selection].clone();
+    let owbm_changed = current_target.as_deref() != Some(owbm.as_str());
     update_config(CONFIG_TARGET_KEY, &owbm)?;
+    if owbm_changed && clear_owrt_target_in(&config_path)? {
+        println!(
+            "{}",
+            "owbm 目标已变更，已清空 CONFIG_OWRT_TARGET，稍后按新源码树的 .config 重新识别。".yellow()
+        );
+    }
 
     let src_dir = current_dir.join(SRCS_DIR).join(&owbm);
     if !src_dir.is_dir() {
@@ -241,6 +292,14 @@ pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
                 "已切换到 {}；原 .config 备份为 {}，menuconfig 后请执行 owbm target save。",
                 target.id(),
                 p.display()
+            )
+            .yellow()
+        ),
+        crate::targets::SwitchOutcome::NoArchive => println!(
+            "{}",
+            format!(
+                "已切换到 {}；该 target 还没有存档，menuconfig 后请执行 owbm target save。",
+                target.id()
             )
             .yellow()
         ),
@@ -382,6 +441,25 @@ mod tests {
         let report = migrate_owrt_state(&dir, "immortal", &known).unwrap();
         assert_eq!(report.legacy_config.as_deref(), Some(legacy.as_path()));
         assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+#[test]
+    fn test_migrate_backs_up_root_config_before_strip() {
+        let dir = temp_dir_for_test("migrate-backup");
+        std::fs::write(
+            dir.join(".config"),
+            "CONFIG_TARGET=immortal\nCONFIG_PACKAGE_mwan3=y\n",
+        )
+        .unwrap();
+        let known = vec![OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) }];
+        let report = migrate_owrt_state(&dir, "immortal", &known).unwrap();
+        assert_eq!(report.stripped, 1);
+        let bak = report.backup.clone().expect("backup path");
+        let text = std::fs::read_to_string(&bak).unwrap();
+        assert!(text.contains("CONFIG_PACKAGE_mwan3=y"));
+        let after = std::fs::read_to_string(dir.join(".config")).unwrap();
+        assert!(!after.contains("CONFIG_PACKAGE_"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

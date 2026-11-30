@@ -537,12 +537,6 @@ pub fn download_source(target: &str, config: &SourceConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn config_sync() -> Result<()> {
-    let target = get_current_target()?;
-    println!("{}", format!("同步目标 {} 的配置...", target).cyan());
-    println!("{}", "sync 校验将在后续接入。".yellow());
-    Ok(())
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchDecision {
     Save,
@@ -554,14 +548,28 @@ pub enum SwitchDecision {
 pub enum SwitchOutcome {
     Switched,
     BackedUp(PathBuf),
+    NoArchive,
     Cancelled,
 }
 
-fn backup_stamp() -> u64 {
-    std::time::SystemTime::now()
+fn backup_path(src_dir: &Path, current: Option<&OwrtTarget>, target: &OwrtTarget) -> PathBuf {
+    let old_name = current
+        .map(|t| t.dir_name())
+        .unwrap_or_else(|| target.dir_name());
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    let stamp = crate::owrt::fmt_utc(now.as_secs());
+    let mut path = src_dir.join(format!(".config.bak-{}-{}", old_name, stamp));
+    if path.exists() {
+        path = src_dir.join(format!(
+            ".config.bak-{}-{}-{:09}",
+            old_name,
+            stamp,
+            now.subsec_nanos()
+        ));
+    }
+    path
 }
 
 pub fn switch_to_at(
@@ -576,6 +584,11 @@ pub fn switch_to_at(
     let root_cfg = project_root.join(CONFIG_FILE);
 
     let (current, dirty) = eval_switch_state(project_root, owbm, target)?;
+    let prev_src: Option<Vec<u8>> = if src_cfg.is_file() {
+        Some(fs::read(&src_cfg)?)
+    } else {
+        None
+    };
 
     if dirty {
         let label = current
@@ -589,12 +602,36 @@ pub fn switch_to_at(
             ),
             Some(SwitchDecision::Cancel) => return Ok(SwitchOutcome::Cancelled),
             Some(SwitchDecision::Save) => {
-                let arc = archive_config(&targets_dir, owbm, &current.clone().unwrap_or_else(|| target.clone()));
+                let real = crate::owrt::detect_from_config_anywhere(&src_cfg)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} 里识别不出唯一的 OpenWrt target，未做任何修改；请先在该源码树里选好 target",
+                        src_cfg.display()
+                    )
+                })?;
+                let arc = archive_config(&targets_dir, owbm, &real);
                 if let Some(parent) = arc.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 fs::copy(&src_cfg, &arc)?;
-                println!("{}", format!("已保存当前 .config 到 {}", arc.display()).green());
+                set_owrt_target_in(&root_cfg, &real)?;
+                println!(
+                    "{}",
+                    format!("已按 .config 内容（{}）保存到 {}", real.id(), arc.display()).green()
+                );
+                if let Some(cur) = &current {
+                    if cur != &real {
+                        println!(
+                            "{}",
+                            format!(
+                                "注意：状态里是 {}，但 .config 内容其实是 {}；已按内容存到 {} 并把状态更新为它。",
+                                cur.id(),
+                                real.id(),
+                                real.id()
+                            )
+                            .yellow()
+                        );
+                    }
+                }
             }
             Some(SwitchDecision::Discard) => {}
         }
@@ -607,27 +644,28 @@ pub fn switch_to_at(
         }
         fs::copy(&new_arc, &src_cfg)?;
         SwitchOutcome::Switched
+    } else if src_cfg.is_file() {
+        let bak = backup_path(&src_dir, current.as_ref(), target);
+        fs::rename(&src_cfg, &bak)?;
+        SwitchOutcome::BackedUp(bak)
     } else {
-        let mut backed = None;
-        if src_cfg.is_file() {
-            let old_name = current
-                .as_ref()
-                .map(|t| t.dir_name())
-                .unwrap_or_else(|| "unknown".to_string());
-            let bak = src_dir.join(format!(".config.bak-{}-{}", old_name, backup_stamp()));
-            fs::rename(&src_cfg, &bak)?;
-            backed = Some(bak);
-        }
-        match backed {
-            Some(p) => SwitchOutcome::BackedUp(p),
-            None => SwitchOutcome::Switched,
-        }
+        SwitchOutcome::NoArchive
     };
 
-    set_owrt_target_in(&root_cfg, target)?;
+    if let Err(err) = set_owrt_target_in(&root_cfg, target) {
+        match &prev_src {
+            Some(bytes) => {
+                let _ = fs::write(&src_cfg, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&src_cfg);
+            }
+        }
+        return Err(err.context("写入状态失败，已回滚源码树 .config"));
+    }
+
     Ok(outcome)
 }
-
 pub(crate) fn ask_decision() -> Result<SwitchDecision> {
     let items = vec!["保存并切换", "不保存直接切换", "取消"];
     let sel = Select::with_theme(&ColorfulTheme::default())
@@ -671,7 +709,6 @@ pub fn save_archive_at(
     project_root: &Path,
     owbm: &str,
     known: &[OwrtTarget],
-    _current_state: &OwrtTarget,
 ) -> Result<OwrtTarget> {
     let src_cfg = project_root.join(SRCS_DIR).join(owbm).join(CONFIG_FILE);
     if !src_cfg.is_file() {
@@ -707,7 +744,31 @@ pub fn list_rows_at(
         .collect()
 }
 
+fn ensure_migrated(root: &Path, owbm: &str, known: &[OwrtTarget]) -> Result<()> {
+    let report = crate::config::migrate_owrt_state(root, owbm, known)?;
+    if let Some(t) = &report.detected {
+        println!("{}", format!("已识别当前 OpenWrt target: {}", t.id()).green());
+    }
+    if report.seeded_packagelist {
+        println!("{}", "已把 packagelist.txt 复制到该 target 目录。".green());
+    }
+    if report.stripped > 0 {
+        println!(
+            "{}",
+            format!(
+                "已从根 .config 移除 {} 条 CONFIG_PACKAGE_*（原文件已备份）。",
+                report.stripped
+            )
+            .yellow()
+        );
+    }
+    Ok(())
+}
+
 pub fn target_use(input: &str, save: bool, force: bool) -> Result<()> {
+    if save && force {
+        anyhow::bail!("--save 与 --force 不能同时使用");
+    }
     let root = env::current_dir().context("无法获取当前工作目录")?;
     let owbm = get_current_target()?;
     let src_dir = root.join(SRCS_DIR).join(&owbm);
@@ -715,6 +776,7 @@ pub fn target_use(input: &str, save: bool, force: bool) -> Result<()> {
         anyhow::bail!("源码目录 {} 不存在，请先 owbm target init", src_dir.display());
     }
     let known = scan_owrt_targets(&src_dir)?;
+    ensure_migrated(&root, &owbm, &known)?;
     let target = OwrtTarget::resolve(input, &known)?;
     let decision = if save {
         Some(SwitchDecision::Save)
@@ -736,6 +798,14 @@ pub fn target_use(input: &str, save: bool, force: bool) -> Result<()> {
             )
             .yellow()
         ),
+        SwitchOutcome::NoArchive => println!(
+            "{}",
+            format!(
+                "已切换到 {}；该 target 还没有存档，menuconfig 后请执行 owbm target save。",
+                target.id()
+            )
+            .yellow()
+        ),
         SwitchOutcome::Cancelled => println!("{}", "已取消切换。".yellow()),
     }
     Ok(())
@@ -745,15 +815,20 @@ pub fn target_save() -> Result<()> {
     let root = env::current_dir().context("无法获取当前工作目录")?;
     let owbm = get_current_target()?;
     let known = scan_owrt_targets(&root.join(SRCS_DIR).join(&owbm))?;
-    let state = get_current_owrt_target()?.ok_or_else(|| {
-        anyhow::anyhow!("还没有选过 OpenWrt target，请先 owbm target use <target>")
-    })?;
-    let saved = save_archive_at(&root, &owbm, &known, &state)?;
-    if saved != state {
-        println!(
-            "{}",
-            format!("注意：.config 里其实是 {}，已按内容存到该 target 并把状态更新为它。", saved.id()).yellow()
-        );
+    let state = get_current_owrt_target()?;
+    let saved = save_archive_at(&root, &owbm, &known)?;
+    if let Some(st) = &state {
+        if st != &saved {
+            println!(
+                "{}",
+                format!(
+                    "注意：状态里是 {}，但 .config 内容其实是 {}；已按内容存到该 target 并把状态更新为它。",
+                    st.id(),
+                    saved.id()
+                )
+                .yellow()
+            );
+        }
     }
     let arc = archive_config(&root.join(TARGETS_DIR), &owbm, &saved);
     println!("{}", format!("已保存存档: {}", arc.display()).green());
@@ -809,25 +884,6 @@ pub fn target_list(plain: bool) -> Result<()> {
     let known = scan_owrt_targets(&src_dir)?;
     if known.is_empty() {
         anyhow::bail!("{} 里扫不到任何 OpenWrt target", src_dir.display());
-    }
-    let report = crate::config::migrate_owrt_state(&root, &owbm, &known)?;
-    if !plain {
-        if let Some(t) = &report.detected {
-            println!("{}", format!("已识别当前 OpenWrt target: {}", t.id()).green());
-        }
-        if report.seeded_packagelist {
-            println!("{}", "已把 packagelist.txt 复制到该 target 目录。".green());
-        }
-        if report.stripped > 0 {
-            println!(
-                "{}",
-                format!(
-                    "已从根 .config 移除 {} 条 CONFIG_PACKAGE_*（包集合已迁移到 per-target packagelist）。",
-                    report.stripped
-                )
-                .yellow()
-            );
-        }
     }
     let current = get_current_owrt_target()?;
     let rows = list_rows_at(&root.join(TARGETS_DIR), &owbm, &known, current.as_ref());
@@ -915,9 +971,12 @@ mod tests {
         std::fs::create_dir_all(new_arc.parent().unwrap()).unwrap();
         std::fs::write(&new_arc, "archived-new=y\n").unwrap();
         switch_to_at(&dir, "immortal", &old, Some(SwitchDecision::Discard)).unwrap();
-        std::fs::write(&src_cfg, "edited=y\n").unwrap();
+        std::fs::write(&src_cfg, "CONFIG_TARGET_mediatek=y\nCONFIG_TARGET_mediatek_filogic=y\n").unwrap();
         switch_to_at(&dir, "immortal", &new, Some(SwitchDecision::Save)).unwrap();
-        assert_eq!(std::fs::read_to_string(&old_arc).unwrap(), "edited=y\n");
+        assert_eq!(
+            std::fs::read_to_string(&old_arc).unwrap(),
+            "CONFIG_TARGET_mediatek=y\nCONFIG_TARGET_mediatek_filogic=y\n"
+        );
         assert_eq!(std::fs::read_to_string(&src_cfg).unwrap(), "archived-new=y\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -932,7 +991,7 @@ fn test_save_uses_config_content_over_state() {
         OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) },
         OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) },
     ];
-    let saved = save_archive_at(&dir, "immortal", &known, &OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) }).unwrap();
+    let saved = save_archive_at(&dir, "immortal", &known).unwrap();
     assert_eq!(saved.id(), "rockchip/armv8");
     let arc = archive_config(&dir.join("targets"), "immortal", &saved);
     assert!(arc.exists());
@@ -955,6 +1014,45 @@ fn test_list_marks_current_and_archived() {
     assert_eq!(rows[1], ("rockchip/armv8".to_string(), true, false));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+    fn test_switch_save_uses_config_content_not_state() {
+        let dir = temp_dir_for_test("switch-save-content");
+        let src_cfg = dir.join("srcs/immortal/.config");
+        std::fs::create_dir_all(src_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            dir.join(".config"),
+            "CONFIG_TARGET=immortal\nCONFIG_OWRT_TARGET=mediatek/filogic\n",
+        )
+        .unwrap();
+        std::fs::write(&src_cfg, "CONFIG_TARGET_rockchip=y\nCONFIG_TARGET_rockchip_armv8=y\n").unwrap();
+        let old = OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) };
+        let new = OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) };
+        let old_arc = archive_config(&dir.join("targets"), "immortal", &old);
+        std::fs::create_dir_all(old_arc.parent().unwrap()).unwrap();
+        std::fs::write(&old_arc, "archived-old=y\n").unwrap();
+        let new_arc = archive_config(&dir.join("targets"), "immortal", &new);
+        std::fs::create_dir_all(new_arc.parent().unwrap()).unwrap();
+        std::fs::write(&new_arc, "archived-new=y\n").unwrap();
+
+        switch_to_at(&dir, "immortal", &new, Some(SwitchDecision::Save)).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&old_arc).unwrap(), "archived-old=y\n");
+        assert_eq!(
+            std::fs::read_to_string(&new_arc).unwrap(),
+            "CONFIG_TARGET_rockchip=y\nCONFIG_TARGET_rockchip_armv8=y\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_switch_no_archive_and_no_config_reports_no_archive() {
+        let dir = temp_dir_for_test("switch-noarchive");
+        let t = OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) };
+        let out = switch_to_at(&dir, "immortal", &t, None).unwrap();
+        assert!(matches!(out, SwitchOutcome::NoArchive));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // OWBM_TEST_APPEND_POINT
 }

@@ -109,7 +109,25 @@ pub fn scan_owrt_targets(src_dir: &Path) -> Result<Vec<OwrtTarget>> {
             continue;
         };
         if subs.is_empty() {
-            out.push(OwrtTarget { board, subtarget: None });
+            let mut derived: Vec<String> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && p.join("target.mk").is_file() {
+                        if let Some(n) = p.file_name().and_then(|x| x.to_str()) {
+                            derived.push(n.to_string());
+                        }
+                    }
+                }
+            }
+            derived.sort();
+            if derived.is_empty() {
+                out.push(OwrtTarget { board, subtarget: None });
+            } else {
+                for s in derived {
+                    out.push(OwrtTarget { board: board.clone(), subtarget: Some(s) });
+                }
+            }
         } else {
             for s in subs {
                 out.push(OwrtTarget { board: board.clone(), subtarget: Some(s) });
@@ -260,6 +278,104 @@ pub fn is_dirty(src_config: &Path, archive_config: &Path) -> Result<bool> {
     }
 }
 
+pub fn parse_target_keys(content: &str) -> Vec<OwrtTarget> {
+    let mut names: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let l = line.trim();
+        let Some(rest) = l.strip_prefix("CONFIG_TARGET_") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix("=y") else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            continue;
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+
+    let mut subs: Vec<OwrtTarget> = Vec::new();
+    for n in &names {
+        for (i, _) in n.match_indices('_') {
+            let (b, s) = (&n[..i], &n[i + 1..]);
+            if s.is_empty() {
+                continue;
+            }
+            if names.iter().any(|x| x == b) {
+                let t = OwrtTarget {
+                    board: b.to_string(),
+                    subtarget: Some(s.to_string()),
+                };
+                if !subs.iter().any(|x| x == &t) {
+                    subs.push(t);
+                }
+            }
+        }
+    }
+    if !subs.is_empty() {
+        return subs;
+    }
+    names
+        .into_iter()
+        .map(|n| OwrtTarget {
+            board: n,
+            subtarget: None,
+        })
+        .collect()
+}
+
+pub fn detect_from_config_anywhere(config_path: &Path) -> Result<Option<OwrtTarget>> {
+    if !config_path.is_file() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+    let mut cands = parse_target_keys(&content);
+    if cands.len() > 1 {
+        bail!(
+            "{} 里同时出现多个 target：{}，请手工确认",
+            config_path.display(),
+            cands.iter().map(|t| t.id()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(cands.pop())
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn fmt_utc(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
 #[cfg(test)]
 pub fn temp_dir_for_test(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("owbm-test-{}-{}", std::process::id(), tag));
@@ -423,6 +539,51 @@ fn test_sha256_hex_standard_vectors() {
         let (board, subs) = parse_board_makefile(content);
         assert_eq!(board.as_deref(), Some("tegra"));
         assert_eq!(subs, vec!["generic".to_string()]);
+    }
+
+#[test]
+    fn test_parse_target_keys_with_subtarget() {
+        let content = "CONFIG_TARGET_mediatek=y\nCONFIG_TARGET_mediatek_filogic=y\nCONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_x=y\nCONFIG_TARGET_MULTI_PROFILE=y\n";
+        let got = parse_target_keys(content);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), "mediatek/filogic");
+    }
+
+    #[test]
+    fn test_parse_target_keys_board_only() {
+        let got = parse_target_keys("CONFIG_TARGET_armsr=y\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), "armsr");
+    }
+
+    #[test]
+    fn test_detect_anywhere_without_known() {
+        let dir = temp_dir_for_test("detect-anywhere");
+        let cfg = dir.join(".config");
+        std::fs::write(&cfg, "CONFIG_TARGET_x86=y\nCONFIG_TARGET_x86_64=y\n").unwrap();
+        assert_eq!(detect_from_config_anywhere(&cfg).unwrap().unwrap().id(), "x86/64");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scan_derives_subtargets_from_target_mk() {
+        let dir = temp_dir_for_test("scan-derived");
+        let src = dir.join("src");
+        let armsr = src.join("target/linux/armsr");
+        std::fs::create_dir_all(armsr.join("armv7")).unwrap();
+        std::fs::create_dir_all(armsr.join("armv8")).unwrap();
+        std::fs::write(armsr.join("Makefile"), "BOARD:=armsr\n").unwrap();
+        std::fs::write(armsr.join("armv7/target.mk"), "DEFAULT_PACKAGES+=x\n").unwrap();
+        std::fs::write(armsr.join("armv8/target.mk"), "DEFAULT_PACKAGES+=y\n").unwrap();
+        let got = scan_owrt_targets(&src).unwrap();
+        assert_eq!(got.iter().map(|t| t.id()).collect::<Vec<_>>(), vec!["armsr/armv7", "armsr/armv8"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fmt_utc_known_value() {
+        assert_eq!(fmt_utc(0), "19700101-000000");
+        assert_eq!(fmt_utc(1700000000), "20231114-221320");
     }
 
     // OWBM_TEST_APPEND_POINT

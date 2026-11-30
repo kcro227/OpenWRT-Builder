@@ -213,9 +213,13 @@ pub fn run() {
         Command::Sync => exit_on_error(crate::packages::sync()),
         Command::Status(args) => {
             let fmt = match args.format.as_str() {
+                "human" => crate::status::StatusFormat::Human,
                 "shell" => crate::status::StatusFormat::Shell,
                 "json" => crate::status::StatusFormat::Json,
-                _ => crate::status::StatusFormat::Human,
+                other => {
+                    eprintln!("未知的 --format: {}（可选 human / shell / json）", other);
+                    process::exit(1);
+                }
             };
             exit_on_error(crate::status::status(fmt))
         }

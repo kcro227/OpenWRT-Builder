@@ -884,3 +884,17 @@ git commit -am "chore(owbm): 冒烟验证后同步工作区" || true
 - Task 12 的 Step 5 会真实改写 srcs/immortal/.config，Step 1 与 Step 6 是它的保险，缺一不可。
 - 回退快照：/mnt/b/custom/owbm-rollback-20261130-231354/
 
+## 评审修复轮（2026-11-30 深夜）
+
+评审提出 1 Critical + 8 Important + 10 Minor，已按「先写失败测试再修」处理：
+
+- C1 切换路径的「保存并切换」按状态名存档 → 改为按 .config 内容识别（detect_from_config_anywhere），新增测试 test_switch_save_uses_config_content_not_state。
+- I1 扫描器漏掉目录派生的 subtarget（armsr/octeon/starfive）→ 补 board/*/target.mk 回退，测试 test_scan_derives_subtargets_from_target_mk。
+- I2 target list 有写副作用、--plain 被提示污染 → 改为只读。
+- I3 迁移删 CONFIG_PACKAGE_* 无备份 → 先备份 .config.owbm-migrate-时间戳，测试 test_migrate_backs_up_root_config_before_strip。
+- I4 无存档且无 .config 时谎报「已载入存档」→ 新增 SwitchOutcome::NoArchive 与文案，测试 test_switch_no_archive_and_no_config_reports_no_archive。
+- I5 切 owbm 目标后 CONFIG_OWRT_TARGET 不重算 → 变更时清空并重新识别。
+- I6 切换非原子 → 失败时回滚源码树 .config。
+- I7 死代码 → 删除 config_sync、set_current_owrt_target，cargo build 0 warning。
+- I8 测试缺口 → 见 C1 的新测试。
+- Minor：备份名改用 YYYYmmdd-HHMMSS（冲突再补纳秒）、save_archive_at 去掉无用参数、--format 非法值报错、--save 与 --force 冲突报错、status human 格式把固件时间转成 UTC、find_firmware 同 mtime 时按文件名定序、package_install 过时文案、补全支持 load。

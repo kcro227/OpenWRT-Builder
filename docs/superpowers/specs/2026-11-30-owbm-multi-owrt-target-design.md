@@ -172,3 +172,11 @@ CONFIG_OWRT_TARGET 缺失 = 还没有选过 OpenWrt target。
 6. **bin/targets/*/config.buildinfo 不参与迁移**：它不是完整 .config（几 KB），与约束冲突，列为非目标。已构建过的 target 在存档建好之前显示 [无存档]，需要重新 menuconfig。
 7. **固件判定口径**：只查当前 owbm + OpenWrt target 对应的 bin/targets/<board>/<subtarget 或 board>/（无 subtarget 时少一层），候选后缀以 targets/immortal/custom/bash_cp.sh 为准：*-sysupgrade.bin、*-sysupgrade.itb、*-sysupgrade.img.gz、*-efi.img.gz，按 mtime 取最新；找不到则 FIRMWARE 为空并提示。绝不跨 target 查找。
 8. **冒烟验证不得损坏正在用的配置**：测试前把 srcs/immortal/.config 复制到 /tmp/owbm-smoke-<时间>.config，测试后还原并比对 sha256，结束状态必须与测试前一致。
+
+## 评审后的实现更正（2026-11-30 深夜）
+
+1. **「无 SUBTARGETS 的板子」这条前提在本源码树里不成立**：armsr、octeon、starfive 的 Makefile 里没有 SUBTARGETS:=，但它们通过 board/sub/target.mk 目录派生 subtarget（与 include/target.mk 的规则一致）。扫描器已补上这条回退：无 SUBTARGETS 时枚举 board/*/target.mk。因此本树里实际是 armsr/armv7、armsr/armv8、octeon/generic、starfive/generic。上文「目录名就是 board、bin 路径少一层」的规则仍然保留给真正没有 subtarget 的板子。
+2. **保存一律以 .config 内容为准**：不只 target save，交互式「保存并切换」与 target use --save 也走内容识别（detect_from_config_anywhere），识别结果与状态不一致时打印提示并把状态改成识别结果；识别不出唯一 target 就报错且不改任何文件。
+3. **迁移删除 CONFIG_PACKAGE_* 前会先把根 .config 备份成 .config.owbm-migrate-时间戳** 并打印路径。
+4. **owbm target list 只读**：迁移只发生在 select / target use / target init，--plain 输出保持纯净供补全消费。
+5. **切换 owbm 目标时清空 CONFIG_OWRT_TARGET**，随后按新源码树的 .config 重新识别。
