@@ -40,6 +40,7 @@ enum Command {
     Target(TargetArgs),
     Package(PackageArgs),
     Sync,
+    Status(StatusArgs),
     Build(BuildArgs),
     Custom(CustomArgs),
     #[command(visible_alias = "exec", alias = "command")]
@@ -102,6 +103,12 @@ enum TargetAction {
         #[arg(long)]
         plain: bool,
     },
+}
+
+#[derive(Args, Debug)]
+struct StatusArgs {
+    #[arg(long, default_value = "human")]
+    format: String,
 }
 
 #[derive(Args, Debug)]
@@ -204,6 +211,14 @@ pub fn run() {
             PackageAction::Install { .. } => exit_on_error(crate::packages::package_install()),
         },
         Command::Sync => exit_on_error(crate::packages::sync()),
+        Command::Status(args) => {
+            let fmt = match args.format.as_str() {
+                "shell" => crate::status::StatusFormat::Shell,
+                "json" => crate::status::StatusFormat::Json,
+                _ => crate::status::StatusFormat::Human,
+            };
+            exit_on_error(crate::status::status(fmt))
+        }
         Command::Build(_) => exit_on_error(crate::build::build()),
         Command::Custom(args) => exit_on_error(crate::build::run_custom_script(&args.name, &args.extra_args)),
         Command::Run(args) => exit_on_error(crate::build::run_command(&args.cmd)),
