@@ -87,6 +87,21 @@ enum TargetAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
+    Use {
+        target: String,
+        #[arg(long)]
+        save: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    Save,
+    Load {
+        target: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        plain: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -178,6 +193,10 @@ pub fn run() {
            TargetAction::Download { .. } => exit_on_error(crate::targets::target_download()),
            TargetAction::Clean { .. } => exit_on_error(crate::targets::target_clean()),
            TargetAction::Distclean { .. } => exit_on_error(crate::targets::target_distclean()),
+           TargetAction::Use { target, save, force } => exit_on_error(crate::targets::target_use(&target, save, force)),
+           TargetAction::Save => exit_on_error(crate::targets::target_save()),
+           TargetAction::Load { target } => exit_on_error(crate::targets::target_load(target.as_deref())),
+           TargetAction::List { plain } => exit_on_error(crate::targets::target_list(plain)),
         },
         Command::Package(args) => match args.action {
             PackageAction::Feed { .. } => exit_on_error(crate::packages::package_feed()),

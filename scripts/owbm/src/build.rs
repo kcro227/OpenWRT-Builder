@@ -158,6 +158,17 @@ pub fn run_command(cmd: &str) -> Result<()> {
 
 pub fn build() -> Result<()> {
     let target = get_current_target()?;
+    let root = std::env::current_dir().context("无法获取当前工作目录")?;
+    if let Some(t) = crate::config::get_current_owrt_target()? {
+        let arc = crate::owrt::archive_config(&root.join(crate::app::TARGETS_DIR), &target, &t);
+        let src = root.join(crate::app::SRCS_DIR).join(&target).join(crate::app::CONFIG_FILE);
+        if crate::owrt::is_dirty(&src, &arc)? {
+            eprintln!(
+                "{}",
+                format!("警告：当前 .config 与 {} 的存档不一致，本次编译用的不是存档版本", t.id()).yellow()
+            );
+        }
+    }
     let args: Vec<String> = env::args().collect();
     let extra_args: Vec<String> = args.iter().skip(2).cloned().collect();
     run_make(&target, &extra_args)?;

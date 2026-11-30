@@ -149,8 +149,8 @@ pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     ensure_dir_exists(path)?;
 
-    let targets = read_targets(path)?;
-    if targets.is_empty() {
+    let owbm_targets = read_targets(path)?;
+    if owbm_targets.is_empty() {
         anyhow::bail!("没有可用的目标，无法选择。");
     }
 
@@ -160,23 +160,92 @@ pub fn change_target<P: AsRef<Path>>(path: P) -> Result<()> {
 
     let default_index = current_target
         .as_ref()
-        .and_then(|cur| targets.iter().position(|t| t == cur))
+        .and_then(|cur| owbm_targets.iter().position(|t| t == cur))
         .unwrap_or(0);
 
     let selection = Select::with_theme(&ColorfulTheme::default())
         .with_prompt(format!(
-            "请选择编译目标 (当前: {})",
+            "请选择 owbm 目标 (当前: {})",
             current_target.as_deref().unwrap_or("无")
         ))
         .default(default_index)
-        .items(&targets)
+        .items(&owbm_targets)
         .interact()
         .context("交互式选择目标失败")?;
 
-    let selected = &targets[selection];
-    update_config(CONFIG_TARGET_KEY, selected)?;
-    println!("{}", format!("已选择目标: {}，并保存到 .config", selected).green());
+    let owbm = owbm_targets[selection].clone();
+    update_config(CONFIG_TARGET_KEY, &owbm)?;
 
+    let src_dir = current_dir.join(SRCS_DIR).join(&owbm);
+    if !src_dir.is_dir() {
+        anyhow::bail!("源码目录 {} 不存在，请先运行 owbm target init", src_dir.display());
+    }
+    let known = crate::owrt::scan_owrt_targets(&src_dir)?;
+    if known.is_empty() {
+        anyhow::bail!("{} 里扫不到任何 OpenWrt target", src_dir.display());
+    }
+
+    let report = migrate_owrt_state(&current_dir, &owbm, &known)?;
+    if let Some(t) = &report.detected {
+        println!("{}", format!("已识别当前 OpenWrt target: {}", t.id()).green());
+    }
+    if report.seeded_packagelist {
+        println!("{}", "已把 packagelist.txt 复制到该 target 目录。".green());
+    }
+    if report.stripped > 0 {
+        println!(
+            "{}",
+            format!("已从根 .config 移除 {} 条 CONFIG_PACKAGE_*（包集合已迁移到 per-target packagelist）。", report.stripped).yellow()
+        );
+    }
+
+    let current_owrt = get_current_owrt_target()?;
+    let rows = crate::targets::list_rows_at(path, &owbm, &known, current_owrt.as_ref());
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|(id, archived, cur)| {
+            format!(
+                "{}{}{}",
+                id,
+                if *cur { " [当前]" } else { "" },
+                if *archived { " [有存档]" } else { " [无存档]" }
+            )
+        })
+        .collect();
+    let owrt_index = current_owrt
+        .as_ref()
+        .and_then(|c| known.iter().position(|t| t == c))
+        .unwrap_or(0);
+    let sel2 = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("请选择 OpenWrt target")
+        .default(owrt_index)
+        .items(&labels)
+        .interact()
+        .context("交互式选择 OpenWrt target 失败")?;
+    let target = known[sel2].clone();
+
+    let (_, dirty) = crate::targets::eval_switch_state(&current_dir, &owbm, &target)?;
+    let decision = if dirty {
+        Some(crate::targets::ask_decision()?)
+    } else {
+        None
+    };
+
+    match crate::targets::switch_to_at(&current_dir, &owbm, &target, decision)? {
+        crate::targets::SwitchOutcome::Switched => {
+            println!("{}", format!("已切换到 {} 并载入存档。", target.id()).green())
+        }
+        crate::targets::SwitchOutcome::BackedUp(p) => println!(
+            "{}",
+            format!(
+                "已切换到 {}；原 .config 备份为 {}，menuconfig 后请执行 owbm target save。",
+                target.id(),
+                p.display()
+            )
+            .yellow()
+        ),
+        crate::targets::SwitchOutcome::Cancelled => println!("{}", "已取消切换。".yellow()),
+    }
     Ok(())
 }
 

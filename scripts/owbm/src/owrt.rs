@@ -55,27 +55,27 @@ impl OwrtTarget {
     }
 }
 
+fn make_var(line: &str, key: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(":=").or_else(|| rest.strip_prefix("="))?;
+    Some(rest.trim().to_string())
+}
+
 pub fn parse_board_makefile(content: &str) -> (Option<String>, Vec<String>) {
     let mut board = None;
     let mut subs: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim();
         if board.is_none() {
-            for pfx in ["BOARD:=", "BOARD=", "BOARD ="] {
-                if let Some(v) = line.strip_prefix(pfx) {
-                    let v = v.trim();
-                    if !v.is_empty() {
-                        board = Some(v.to_string());
-                    }
-                    break;
+            if let Some(v) = make_var(line, "BOARD") {
+                if !v.is_empty() {
+                    board = Some(v);
                 }
             }
         }
-        for pfx in ["SUBTARGETS:=", "SUBTARGETS=", "SUBTARGETS ="] {
-            if let Some(v) = line.strip_prefix(pfx) {
-                subs = v.split_whitespace().map(|s| s.to_string()).collect();
-                break;
-            }
+        if let Some(v) = make_var(line, "SUBTARGETS") {
+            subs = v.split_whitespace().map(|x| x.to_string()).collect();
         }
     }
     (board, subs)
@@ -99,7 +99,6 @@ pub fn scan_owrt_targets(src_dir: &Path) -> Result<Vec<OwrtTarget>> {
     for dir in dirs {
         let mk = dir.join("Makefile");
         if !mk.is_file() {
-            eprintln!("警告: {} 没有 Makefile，跳过", dir.display());
             continue;
         }
         let content = std::fs::read_to_string(&mk)
@@ -417,6 +416,14 @@ fn test_sha256_hex_standard_vectors() {
     assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }
+
+    #[test]
+    fn test_parse_makefile_with_spaced_assign() {
+        let content = "ARCH := arm\nBOARD := tegra\nSUBTARGETS := generic\n";
+        let (board, subs) = parse_board_makefile(content);
+        assert_eq!(board.as_deref(), Some("tegra"));
+        assert_eq!(subs, vec!["generic".to_string()]);
+    }
 
     // OWBM_TEST_APPEND_POINT
 }
