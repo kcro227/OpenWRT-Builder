@@ -122,6 +122,31 @@ pub fn scan_owrt_targets(src_dir: &Path) -> Result<Vec<OwrtTarget>> {
     Ok(out)
 }
 
+pub fn detect_from_config(config_path: &Path, known: &[OwrtTarget]) -> Result<Option<OwrtTarget>> {
+    if !config_path.is_file() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(config_path)
+        .with_context(|| format!("读取 {} 失败", config_path.display()))?;
+
+    let mut hits: Vec<OwrtTarget> = Vec::new();
+    for t in known {
+        let needle = format!("CONFIG_TARGET_{}=y", t.dir_name());
+        if content.lines().any(|l| l.trim() == needle) {
+            hits.push(t.clone());
+        }
+    }
+
+    if hits.len() > 1 {
+        bail!(
+            "{} 里同时匹配到多个 target：{}，请用 owbm target use 明确指定",
+            config_path.display(),
+            hits.iter().map(|t| t.id()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(hits.into_iter().next())
+}
+
 #[cfg(test)]
 pub fn temp_dir_for_test(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("owbm-test-{}-{}", std::process::id(), tag));
@@ -203,6 +228,35 @@ fn test_scan_skips_dir_without_makefile_and_sorts() {
     let got = scan_owrt_targets(&src).unwrap();
     assert_eq!(got.iter().map(|t| t.id()).collect::<Vec<_>>(), vec!["mediatek/filogic"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_detect_with_subtarget() {
+    let dir = temp_dir_for_test("detect-sub");
+    let cfg = dir.join(".config");
+    std::fs::write(&cfg, "CONFIG_TARGET_mediatek=y\nCONFIG_TARGET_mediatek_filogic=y\n").unwrap();
+    let known = vec![
+        OwrtTarget { board: "mediatek".into(), subtarget: Some("filogic".into()) },
+        OwrtTarget { board: "rockchip".into(), subtarget: Some("armv8".into()) },
+    ];
+    assert_eq!(detect_from_config(&cfg, &known).unwrap().unwrap().id(), "mediatek/filogic");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_detect_without_subtarget() {
+    let dir = temp_dir_for_test("detect-nosub");
+    let cfg = dir.join(".config");
+    std::fs::write(&cfg, "CONFIG_TARGET_armsr=y\n").unwrap();
+    let known = vec![OwrtTarget { board: "armsr".into(), subtarget: None }];
+    assert_eq!(detect_from_config(&cfg, &known).unwrap().unwrap().id(), "armsr");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_detect_missing_file_returns_none() {
+    let known = vec![OwrtTarget { board: "armsr".into(), subtarget: None }];
+    assert!(detect_from_config(Path::new("/nonexistent/owbm/.config"), &known).unwrap().is_none());
 }
 
     // OWBM_TEST_APPEND_POINT
